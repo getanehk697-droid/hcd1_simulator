@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPen, QPixmap
+import math
+from dataclasses import dataclass
+
+from PySide6.QtCore import Qt, Signal, QRectF
+from PySide6.QtGui import QBrush, QColor, QConicalGradient, QFont, QGradient, QImage, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -20,6 +23,218 @@ from PySide6.QtWidgets import (
 )
 
 from simulator.simulation_engine import SimulationFrame
+
+
+@dataclass
+class ForwardViewConfig:
+    """Configuration for forward-facing spatial awareness visualization."""
+    field_of_view_deg: float = 70.0
+    draw_horizon: bool = True
+    draw_obstacle_markers: bool = True
+    draw_range_circles: bool = True
+    draw_object_labels: bool = True
+    min_object_distance_m: float = 0.5
+    max_object_distance_m: float = 15.0
+
+
+class SpatialAwarenessView:
+    """Forward-facing coordinate visualization for spatial awareness overlay."""
+
+    def __init__(self, config: ForwardViewConfig | None = None):
+        self.config = config or ForwardViewConfig()
+
+    def render_forward_view(
+        self,
+        painter: QPainter,
+        target_rect: QRectF,
+        drone_yaw_rad: float | None,
+        objects: tuple,
+        rays: tuple,
+        voxel_size_m: float,
+        is_simulated: bool,
+    ) -> None:
+        """Render a forward-facing coordinate view with obstacles and measurements."""
+        if not objects and not rays:
+            return
+
+        # Draw gradient background for depth perception
+        self._draw_depth_gradient(painter, target_rect)
+
+        # Draw grid lines for distance reference
+        self._draw_distance_grid(painter, target_rect)
+
+        # Draw range rays (observed free space / occupied cells)
+        self._draw_range_rays(painter, target_rect, rays, drone_yaw_rad)
+
+        # Draw obstacle markers and object positions
+        self._draw_obstacles(painter, target_rect, objects, drone_yaw_rad)
+
+        # Draw horizon line if enabled
+        if self.config.draw_horizon:
+            self._draw_horizon(painter, target_rect)
+
+    def _draw_depth_gradient(
+        self, painter: QPainter, rect: QRectF
+    ) -> None:
+        """Draw a subtle depth gradient from foreground (bright) to background (dark)."""
+        gradient = QConicalGradient(rect.center(), 0)
+        gradient.setColorAt(0.0, QColor(20, 30, 45, 120))
+        gradient.setColorAt(1.0, QColor(10, 15, 25, 180))
+        painter.setBrush(gradient)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.drawRoundedRect(rect, 4, 4)
+
+    def _draw_distance_grid(
+        self, painter: QPainter, rect: QRectF
+    ) -> None:
+        """Draw distance reference circles at 3m intervals."""
+        center = rect.center()
+        radius = min(rect.width(), rect.height()) * 0.45
+
+        for distance_m, color in [
+            (3.0, QColor(100, 150, 200, 80)),
+            (6.0, QColor(80, 120, 180, 60)),
+            (9.0, QColor(60, 100, 160, 40)),
+            (12.0, QColor(40, 80, 140, 30)),
+            (15.0, QColor(20, 60, 120, 20)),
+        ]:
+            painter.setPen(QPen(color, 1.0, Qt.PenStyle.DashLine))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawEllipse(center, radius * (distance_m / 15.0), radius * (distance_m / 15.0))
+
+            # Draw distance label on the right edge
+            label = f"{distance_m:.0f}m"
+            painter.setPen(QPen(QColor(100, 150, 200), 1.0))
+            painter.setFont(QFont("Consolas", 7))
+            painter.drawText(
+                rect.right() - 30,
+                center.y() - 10,
+                label
+            )
+
+    def _draw_horizon(
+        self, painter: QPainter, rect: QRectF
+    ) -> None:
+        """Draw a subtle horizon line dividing sky and ground."""
+        center_y = rect.center().y()
+        painter.setPen(QPen(QColor(100, 100, 120, 180), 1.0, Qt.PenStyle.DashDotLine))
+        painter.drawLine(rect.left(), center_y, rect.right(), center_y)
+
+        # Horizon label
+        painter.setFont(QFont("Consolas", 7))
+        painter.setPen(QPen(QColor(150, 150, 170), 1.0))
+        painter.drawText(rect.left() + 5, center_y - 5, "HORIZON")
+
+    def _draw_range_rays(
+        self,
+        painter: QPainter,
+        rect: QRectF,
+        rays: tuple,
+        drone_yaw_rad: float | None,
+    ) -> None:
+        """Draw observed range rays showing measured distances."""
+        center = rect.center()
+        max_dist = self.config.max_object_distance_m
+        radius = min(rect.width(), rect.height()) * 0.45
+
+        for ray in rays:
+            if not ray.confidence or ray.confidence < 0.5:
+                continue
+
+            # Convert endpoint to angular position relative to drone orientation
+            dx = ray.endpoint_enu_m[0] - ray.origin_enu_m[0]
+            dy = ray.endpoint_enu_m[1] - ray.origin_enu_m[1]
+
+            if dx <= 0:
+                continue  # Behind the drone
+
+            distance = math.sqrt(dx * dx + dy * dy)
+            if distance > max_dist:
+                distance = max_dist
+
+            # Calculate angle relative to forward (X) axis
+            angle = math.atan2(dy, dx)
+            if drone_yaw_rad is not None:
+                angle -= drone_yaw_rad
+
+            # Convert angle to screen coordinates
+            screen_angle = angle  # Already in radians
+            screen_x = center.x() + (distance / max_dist) * radius * math.cos(screen_angle)
+            screen_y = center.y() + (distance / max_dist) * radius * math.sin(screen_angle)
+
+            # Draw ray
+            alpha = int(200 * ray.confidence)
+            pen_color = QColor(0, 200, 150, alpha) if ray.is_simulated else QColor(0, 255, 200, alpha)
+            painter.setPen(QPen(pen_color, 2.0, Qt.PenStyle.SolidLine))
+            painter.drawLine(center.x(), center.y(), screen_x, screen_y)
+
+    def _draw_obstacles(
+        self,
+        painter: QPainter,
+        rect: QRectF,
+        objects: tuple,
+        drone_yaw_rad: float | None,
+    ) -> None:
+        """Draw obstacle markers and object positions with uncertainty bounds."""
+        center = rect.center()
+        radius = min(rect.width(), rect.height()) * 0.45
+        max_dist = self.config.max_object_distance_m
+
+        for obj in objects:
+            if obj.estimated_enu_m is None:
+                continue
+
+            # Convert to relative position from drone
+            dx = obj.estimated_enu_m[0]
+            dy = obj.estimated_enu_m[1]
+
+            if dx <= 0:
+                continue  # Behind the drone
+
+            distance = math.sqrt(dx * dx + dy * dy)
+            if distance > max_dist:
+                distance = max_dist
+
+            # Calculate angle relative to forward
+            angle = math.atan2(dy, dx)
+            if drone_yaw_rad is not None:
+                angle -= drone_yaw_rad
+
+            # Convert to screen coordinates
+            screen_x = center.x() + (distance / max_dist) * radius * math.cos(angle)
+            screen_y = center.y() + (distance / max_dist) * radius * math.sin(angle)
+
+            # Draw marker based on category and route relevance
+            if obj.route_relevant:
+                color = QColor(245, 158, 66, 220)  # Amber for route-relevant
+                size = 10
+            elif obj.confidence >= 0.7:
+                color = QColor(34, 197, 94, 200)  # Green for high confidence
+                size = 8
+            else:
+                color = QColor(161, 161, 173, 180)  # Gray for lower confidence
+                size = 6
+
+            # Draw filled circle marker
+            painter.setBrush(QBrush(color))
+            painter.setPen(QPen(color.darker(150), 1.0))
+            painter.drawEllipse(screen_x - size/2, screen_y - size/2, size, size)
+
+            # Draw uncertainty circle if available
+            if obj.uncertainty_m is not None and obj.uncertainty_m > 0:
+                uncertainty_radius = (obj.uncertainty_m / max_dist) * radius
+                uncertainty_color = QColor(color.red(), color.green(), color.blue(), 80)
+                painter.setPen(QPen(uncertainty_color, 1.0, Qt.PenStyle.DashLine))
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawEllipse(screen_x - uncertainty_radius, screen_y - uncertainty_radius,
+                                   uncertainty_radius * 2, uncertainty_radius * 2)
+
+            # Draw object label if enabled
+            if self.config.draw_object_labels and obj.confidence >= 0.3:
+                label = f"#{obj.object_id}"
+                painter.setPen(QPen(QColor(226, 232, 240), 1.0))
+                painter.setFont(QFont("Consolas", 6, QFont.Weight.Bold))
+                painter.drawText(screen_x + 5, screen_y - 5, label)
 
 
 class VisionDashboard(QWidget):
