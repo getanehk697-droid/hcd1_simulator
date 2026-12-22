@@ -5,10 +5,11 @@ from __future__ import annotations
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
+import sys
 import time
 
 from PySide6.QtCore import QEvent, Qt, QTimer
-from PySide6.QtGui import QKeyEvent
+from PySide6.QtGui import QImage, QKeyEvent
 from PySide6.QtWidgets import QApplication, QFileDialog, QMainWindow, QSplitter, QTabWidget, QVBoxLayout, QWidget
 
 from integration.project_loader import inspect_project
@@ -25,6 +26,16 @@ from gcs.mission_file import (
     save_mission_file,
 )
 from simulator.simulation_engine import ControlMode, SimulationEngine, SimulationFrame, SimulationStatus
+# Assignment 5 wiring: root-level modules live at the project root, two levels
+# above this ui package. Append the project root so those imports resolve,
+# mirroring the sys.path precedent used by hcd1_simulator/simulation_engine.py.
+_HCD1_PROJECT_ROOT = Path(__file__).resolve().parents[2]
+if str(_HCD1_PROJECT_ROOT) not in sys.path:
+    sys.path.append(str(_HCD1_PROJECT_ROOT))
+from esp32_link import Esp32Link  # Assignment 5 wiring
+from mpu6050_provider import Mpu6050Provider  # Assignment 5 wiring
+from camera_adapter import CameraBackend, CameraInputAdapter, CameraStatus  # Assignment 5 wiring
+from data_sources import DataSourceManager  # Assignment 5 wiring
 from ui.console import SystemConsole
 from ui.controls import SimulationControlsPanel
 from ui.flight_control_panel import FlightControlPanel
@@ -62,6 +73,17 @@ class MainWindow(QMainWindow):
             (),
             datetime.now(timezone.utc),
         )
+
+        def _utc_clock() -> datetime:
+            return datetime.now(timezone.utc)
+
+        self._clock = _utc_clock
+
+        # Assignment 5: hardware providers
+        self._esp32_link: Esp32Link | None = None
+        self._mpu6050_provider: Mpu6050Provider | None = None
+        self._camera_adapter: CameraInputAdapter | None = None
+        self._data_source_manager = DataSourceManager(clock=self._clock)
         try:
             self._controller_backend: PygameControllerBackend | None = (
                 PygameControllerBackend()
@@ -206,6 +228,7 @@ class MainWindow(QMainWindow):
             self.console.log("ERROR", f"Camera discovery failed: {error}")
         else:
             self.vision_dashboard.set_camera_status("SIMULATED FORWARD CAMERA [SIM]")
+        self._initialize_hardware_providers()
         if self._controller_error is not None:
             self.manual_flight.set_controller_snapshot(
                 ControllerSnapshot(
@@ -834,6 +857,175 @@ class MainWindow(QMainWindow):
         if status.startswith("ERROR:"):
             self.console.log("ERROR", status)
 
+    def _initialize_hardware_providers(self) -> None:
+        """Assignment 5: set up Esp32Link/Mpu6050Provider/CameraAdapter wiring.
+
+        Hardware providers are intentionally left ``None`` until a serial port
+        is configured: with nothing to connect to, Esp32Link is never
+        constructed and the dashboard honestly shows "not configured" instead
+        of fabricating a connection.  Mpu6050Provider wraps Esp32Link
+        (satisfying MessageSource via poll()) only when a link exists.  The
+        camera adapter wraps LocalWebcamCapture via a small shim that bridges
+        Qt's signal-driven QImage frames into CameraFrameInput pull frames.
+        """
+        # ESP32 link: not constructed at startup without a configured port.
+        # The dashboard reports "not configured" until one is provided.
+        self._esp32_link = None
+        self.console.log("MODULE", "ESP32 link not configured (no serial port).")
+
+        # MPU-6050 provider: requires a MessageSource; Esp32Link satisfies it
+        # via poll(), but only when a link exists. Leave None until then.
+        self._mpu6050_provider = None
+        self.console.log("MODULE", "MPU-6050 provider not configured (no ESP32 link).")
+
+        # Camera adapter wrapping LocalWebcamCapture through a Qt→adapter shim.
+        # LocalWebcamCapture is signal-driven (no frame buffer), so the shim
+        # buffers the latest QImage frame_ready emission and poll_frame pulls
+        # it into a real (non-simulated) CameraFrameInput.
+        class LocalWebcamCaptureBackend(CameraBackend):
+            """Shim exposing LocalWebcamCapture as a CameraBackend.
+
+            Buffers the most recent frame_ready QImage emission and converts
+            it to a numpy RGB HxWx3 uint8 CameraFrameInput on each poll_frame
+            call.  Never blocks, never fabricates frames.
+            """
+
+            def __init__(self, capture: LocalWebcamCapture) -> None:
+                self._capture = capture
+                self._started = False
+                self._buffered_frame: CameraFrameInput | None = None
+                capture.frame_ready.connect(self._on_frame_ready)
+
+            def _on_frame_ready(
+                self,
+                image: QImage,
+                timestamp: str,
+                width: int,
+                height: int,
+                fps: float,
+            ) -> None:
+                """Convert a Qt RGB888 QImage into a CameraFrameInput buffer."""
+                try:
+                    image = image.convertToFormat(QImage.Format.Format_RGB888)
+                    ptr = image.constBits()
+                    ptr.setsize(image.sizeInBytes())
+                    import numpy as np
+
+                    arr = np.frombuffer(ptr, dtype=np.uint8).reshape(
+                        height, width, 3
+                    )
+                    self._buffered_frame = CameraFrameInput(
+                        frame_id=f"local-webcam-{width}x{height}",
+                        timestamp=datetime.fromisoformat(timestamp),
+                        image_rgb=arr.copy(),
+                        fov_deg=70.0,
+                        is_simulated=False,
+                        valid=True,
+                    )
+                except Exception as error:  # noqa: BLE001
+                    self.console.log("ERROR", f"Camera frame bridge failed: {error}")
+                    self._buffered_frame = None
+
+            def start(self, device_id: str | None) -> None:
+                self._capture.start(device_id)
+                self._started = True
+
+            def stop(self) -> None:
+                self._capture.stop()
+                self._started = False
+
+            def poll_frame(self) -> CameraFrameInput | None:
+                frame = self._buffered_frame
+                self._buffered_frame = None
+                return frame
+
+        self._camera_adapter = CameraInputAdapter(
+            backend=LocalWebcamCaptureBackend(self.local_camera),
+            clock=self._clock,
+            stale_after_s=2.0,
+            disconnect_after_s=10.0,
+        )
+        # Do not auto-start the camera here: hardware capture is user-initiated
+        # (via the vision dashboard camera source) so we never open a webcam
+        # the operator did not ask for.
+        self.console.log("MODULE", "Camera adapter initialized (user-started).")
+
+        # Initial camera availability: not available until frames arrive.
+        self._data_source_manager.set_camera_available(False)
+
+        # Update telemetry with initial hardware state ("not configured").
+        self._update_hardware_health_display()
+
+    def _update_hardware_health_display(self) -> None:
+        """Assignment 5: poll hardware providers and update TelemetryPanel."""
+        now = self._clock()
+
+        # ESP32 link
+        esp32_state = "not configured"
+        esp32_last_seen = None
+        esp32_note = None
+        mode = "simulation"
+        if self._esp32_link is not None:
+            diag = self._esp32_link.diagnostics()
+            esp32_state = diag.connection_status.value
+            esp32_last_seen = diag.last_message_at
+            mode = "hardware" if self._esp32_link.connected else "simulation"
+            esp32_note = (
+                None
+                if esp32_last_seen is not None
+                else "No messages received yet."
+            )
+        else:
+            esp32_note = "No serial port configured."
+
+        # MPU-6050 (wraps Esp32Link; only present when a link exists)
+        mpu_channels = None
+        if self._mpu6050_provider is not None:
+            mpu_channels = self._mpu6050_provider.health()
+
+        # Camera
+        cam_status = "--"
+        cam_frames = 0
+        cam_age_s = None
+        if self._camera_adapter is not None:
+            cam = self._camera_adapter.status()
+            cam_status = cam.describe()
+            cam_frames = cam.frame_count
+            cam_age_s = cam.seconds_since_last_frame
+
+        self.telemetry.update_hardware_health(
+            mode=mode,
+            esp32_state=esp32_state,
+            esp32_last_seen=esp32_last_seen,
+            now=now,
+            mpu_channels=mpu_channels,
+            cam_status=cam_status,
+            cam_frames=cam_frames,
+            cam_age_s=cam_age_s,
+            esp32_note=esp32_note,
+        )
+
+        # Update DataSourceManager camera availability
+        self._data_source_manager.set_camera_available(
+            self._camera_adapter.is_available if self._camera_adapter else False
+        )
+
+        # Update console with major state changes
+        esp32_connected = self._esp32_link is not None and self._esp32_link.connected
+        if esp32_connected and not getattr(self, "_esp32_logged_connected", False):
+            self.console.log("MODULE", "ESP32 link CONNECTED (hardware monitoring mode).")
+            self._esp32_logged_connected = True
+        elif not esp32_connected and getattr(self, "_esp32_logged_connected", False):
+            self.console.log("WARN", "ESP32 link DISCONNECTED.")
+            self._esp32_logged_connected = False
+
+        if self._camera_adapter and cam_frames > 0 and not getattr(self, "_cam_logged_frames", False):
+            self.console.log("SENSOR", f"Camera delivering frames: {cam_frames} total.")
+            self._cam_logged_frames = True
+        elif self._camera_adapter and cam_frames == 0 and getattr(self, "_cam_logged_frames", False):
+            self.console.log("WARN", "Camera stopped delivering frames.")
+            self._cam_logged_frames = False
+
     def _on_tick(self) -> None:
         if self.engine.status is not SimulationStatus.RUNNING:
             return
@@ -844,6 +1036,7 @@ class MainWindow(QMainWindow):
 
         frame = self.engine.step()
         self._render_frame(frame)
+        self._update_hardware_health_display()  # Assignment 5: poll hardware every frame
         if self.engine.mission_last_error:
             if self.engine.mission_last_error != self._last_mission_error_logged:
                 self.console.log(
